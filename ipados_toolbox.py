@@ -27,7 +27,9 @@ from tkinter import filedialog, messagebox, simpledialog
 
 import customtkinter as ctk
 
-VERSION = "1.1.0"
+import cloud
+
+VERSION = "1.2.0"
 DEFAULT_REPO = "zhuyejun520/ipados-toolbox"
 APP_TITLE = "iPadOS 安装工具箱"
 PY_REL = Path("host") / "python" / "python.exe"
@@ -695,15 +697,262 @@ class Toolbox(ctk.CTk):
         self.tabs.pack(fill="both", expand=True, padx=18, pady=(0, 8))
         self.tab_ipados = self.tabs.add("安装 iPadOS")
         self.tab_visor = self.tabs.add("多系统引导")
+        self.tab_cloud = self.tabs.add("云端下载")
 
         self._build_ipados(self.tab_ipados)
         self._build_visor(self.tab_visor)
+        self._build_cloud(self.tab_cloud)
 
         self.lbl_status = ctk.CTkLabel(self, text="就绪", font=ui_font(12),
                                        text_color="#9a9a9a", anchor="w")
         self.lbl_status.pack(fill="x", padx=18, pady=(0, 10))
 
         self._auto_detect()
+
+    # ============================================================ 更新
+    def check_update(self):
+        st = load_state()
+        repo = (st.get("update_repo") or "").strip() or DEFAULT_REPO
+        if repo.count("/") != 1:
+            messagebox.showerror(APP_TITLE, f"更新地址无效：{repo}")
+            return
+        self.btn_update.configure(text="检查中…", state="disabled")
+        self.lbl_status.configure(text=f"正在检查 {repo} 的最新版本…")
+        threading.Thread(target=self._check_worker, args=(repo,), daemon=True).start()
+
+    def _check_worker(self, repo: str):
+        try:
+            rel = github_latest(repo)
+        except urllib.error.HTTPError as e:
+            code = e.code
+            msg = {404: "仓库或 Release 不存在", 403: "GitHub API 限流，稍后再试"}.get(code, f"HTTP {code}")
+            self.after(0, lambda: self._update_done(None, msg))
+            return
+        except Exception as e:
+            self.after(0, lambda: self._update_done(None, f"网络错误：{e}"))
+            return
+        self.after(0, lambda: self._update_done(rel, None))
+
+    def _update_done(self, rel, err):
+        self.btn_update.configure(text=f"v{VERSION} · 检查更新", state="normal")
+        if err:
+            self.lbl_status.configure(text=f"检查更新失败：{err}")
+            messagebox.showerror(APP_TITLE, f"检查更新失败：\n{err}")
+            return
+        tag = rel.get("tag_name") or "?"
+        latest = parse_ver(tag)
+        cur = parse_ver(VERSION)
+        asset = pick_asset(rel)
+        body = (rel.get("body") or "").strip()
+        info = f"当前版本：v{VERSION}\n最新版本：{tag}\n\n"
+        if body:
+            info += body[:600] + ("\n…" if len(body) > 600 else "") + "\n\n"
+        if latest <= cur:
+            self.lbl_status.configure(text=f"已是最新版本（{tag}）")
+            messagebox.showinfo(APP_TITLE, info + "已经是最新版本。")
+            return
+        if not asset:
+            messagebox.showwarning(APP_TITLE, info + "该 Release 没有 .exe / .zip 附件，无法自动更新。")
+            return
+        if not messagebox.askyesno(APP_TITLE,
+                                   info + f"附件：{asset['name']}（{fmt_size(asset.get('size', 0))}）\n\n"
+                                          "下载并替换当前程序？程序会自动重启。"):
+            return
+        self.btn_update.configure(text="下载中…", state="disabled")
+        self.lbl_status.configure(text=f"正在下载 {asset['name']}…")
+        threading.Thread(target=self._download_worker, args=(asset,), daemon=True).start()
+
+    def _download_worker(self, asset):
+        try:
+            tmp = Path(tempfile.gettempdir()) / asset["name"]
+            download(asset["browser_download_url"], tmp,
+                     progress=lambda d, t: self.after(0, lambda: self.lbl_status.configure(
+                         text=f"下载中 {fmt_size(d)}" + (f" / {fmt_size(t)}" if t else ""))))
+            new_exe = tmp
+            if tmp.suffix.lower() == ".zip":
+                with zipfile.ZipFile(tmp) as zf:
+                    exe_name = next((n for n in zf.namelist() if n.lower().endswith(".exe")), None)
+                    if not exe_name:
+                        self.after(0, lambda: self._update_failed("压缩包里没有 exe"))
+                        return
+                    extracted = tmp.parent / Path(exe_name).name
+                    with zf.open(exe_name) as src, open(extracted, "wb") as dst:
+                        shutil.copyfileobj(src, dst)
+                    new_exe = extracted
+            if not self_replace(new_exe):
+                self.after(0, lambda: self._update_failed("无法启动替换脚本"))
+                return
+            self.after(0, lambda: self.lbl_status.configure(text="更新已就绪，程序即将重启…"))
+            self.after(1500, self.destroy)
+        except Exception as e:
+            self.after(0, lambda: self._update_failed(str(e)))
+
+    def _update_failed(self, msg):
+        self.btn_update.configure(text=f"v{VERSION} · 检查更新", state="normal")
+        self.lbl_status.configure(text=f"更新失败：{msg}")
+        messagebox.showerror(APP_TITLE, f"更新失败：\n{msg}")
+
+    # ============================================================ 云端下载
+    def _build_cloud(self, parent):
+        scroll = ctk.CTkScrollableFrame(parent, fg_color="transparent",
+                                        scrollbar_button_color="#333",
+                                        scrollbar_button_hover_color="#444")
+        scroll.pack(fill="both", expand=True)
+
+        card = self._card(scroll, "云端资源库")
+        row = ctk.CTkFrame(card, fg_color="transparent")
+        row.pack(fill="x")
+        self.btn_cloud_refresh = self._btn(row, "刷新列表", self.refresh_cloud, 110)
+        self.btn_cloud_refresh.pack(side="left")
+        self.btn_cloud_all = self._btn(row, "全部下载", self.download_all_cloud, 110, muted=True)
+        self.btn_cloud_all.pack(side="left", padx=8)
+        self.lbl_cloud_state = ctk.CTkLabel(row, text="未加载", font=ui_font(12),
+                                            text_color="#777", anchor="w")
+        self.lbl_cloud_state.pack(side="left", padx=10, fill="x", expand=True)
+
+        self.cloud_list = ctk.CTkScrollableFrame(card, fg_color="#161616",
+                                                 height=320, corner_radius=10)
+        self.cloud_list.pack(fill="both", expand=True, pady=(10, 0))
+
+        self.cloud_bar = ctk.CTkProgressBar(card, height=8, corner_radius=4)
+        self.cloud_bar.pack(fill="x", pady=(10, 0))
+        self.cloud_bar.set(0)
+        self.lbl_cloud_progress = ctk.CTkLabel(card, text="", font=ui_font(11),
+                                               text_color="#9a9a9a", anchor="w")
+        self.lbl_cloud_progress.pack(fill="x", pady=(4, 0))
+
+        note = ctk.CTkFrame(scroll, fg_color="#1e1e1e", corner_radius=14)
+        note.pack(fill="x", padx=4, pady=(0, 10))
+        ctk.CTkLabel(note, text="说明", font=ui_font(14, True),
+                     text_color="#8ab4f8").pack(anchor="w", padx=16, pady=(10, 4))
+        ctk.CTkLabel(note,
+                     text="· 资源来自 GitHub 仓库 zhuyejun520/nabu-cloud\n"
+                          "· 大于 2 GiB 的文件会拆成 7z 分卷，下载后自动合并解压\n"
+                          "· 下载保存在程序目录的 cloud-download 文件夹\n"
+                          "· 全部下载耗时取决于你的带宽",
+                     font=ui_font(12), text_color="#9a9a9a", justify="left",
+                     anchor="w").pack(fill="x", padx=18, pady=(0, 12))
+
+    def refresh_cloud(self):
+        self.lbl_cloud_state.configure(text="正在读取云端列表…")
+        threading.Thread(target=self._cloud_fetch, daemon=True).start()
+
+    def _cloud_fetch(self):
+        try:
+            import cloud
+            items = cloud.list_items()
+            self.after(0, lambda: self._render_cloud(items))
+        except Exception as e:
+            self.after(0, lambda: self.lbl_cloud_state.configure(
+                text=f"读取失败：{e}", text_color="#e08a8a"))
+
+    def _render_cloud(self, items):
+        for w in self.cloud_list.winfo_children():
+            w.destroy()
+        if not items:
+            self.lbl_cloud_state.configure(text="云端暂无资源", text_color="#777")
+            return
+
+        total = sum(i["size"] for i in items)
+        self.lbl_cloud_state.configure(
+            text=f"{len(items)} 项，共 {fmt_size(total)}", text_color="#7ddc7d")
+        self._cloud_items = items
+
+        # 按文件夹分组
+        groups = {}
+        for it in items:
+            groups.setdefault(it["folder"] or "未分类", []).append(it)
+
+        for folder in sorted(groups):
+            head = ctk.CTkLabel(self.cloud_list, text=f"📁 {folder}",
+                                font=ui_font(12, True), text_color="#8ab4f8", anchor="w")
+            head.pack(fill="x", padx=8, pady=(8, 2))
+
+            for it in sorted(groups[folder], key=lambda x: x["name"]):
+                row = ctk.CTkFrame(self.cloud_list, fg_color="transparent")
+                row.pack(fill="x", padx=20, pady=2)
+
+                title = it["name"]
+                if it["split"]:
+                    title += f"  (分卷×{len(it['parts'])})"
+                ctk.CTkLabel(row, text=title, font=ui_font(12), anchor="w",
+                             width=430).pack(side="left")
+                ctk.CTkLabel(row, text=fmt_size(it["size"]), font=ui_font(11),
+                             text_color="#8a8a8a", width=90).pack(side="left")
+                ctk.CTkButton(row, text="下载", width=64, height=26, corner_radius=6,
+                              font=ui_font(11),
+                              command=lambda x=it: self.download_cloud_item(x)).pack(side="right")
+
+    def download_all_cloud(self):
+        items = getattr(self, "_cloud_items", None)
+        if not items:
+            messagebox.showwarning(APP_TITLE, "列表还没加载，先点「刷新列表」")
+            return
+        total = sum(i["size"] for i in items)
+        if not messagebox.askyesno(APP_TITLE,
+                                   f"将下载 {len(items)} 项，共 {fmt_size(total)}。\n\n"
+                                   f"保存到：{cloud.default_download_dir()}\n\n开始？"):
+            return
+        threading.Thread(target=self._cloud_worker, args=(items,), daemon=True).start()
+
+    def download_cloud_item(self, item):
+        threading.Thread(target=self._cloud_worker, args=([item],), daemon=True).start()
+
+    def _cloud_worker(self, items):
+        import cloud
+        out = cloud.default_download_dir()
+        out.mkdir(parents=True, exist_ok=True)
+        total = sum(i["size"] for i in items)
+        done_base = 0
+
+        for it in items:
+            folder = it["folder"]
+            target_dir = (out / folder) if folder else out
+            target_dir.mkdir(parents=True, exist_ok=True)
+
+            self.after(0, lambda t=it["name"]: self.lbl_cloud_progress.configure(
+                text=f"下载 {t}…", text_color="#9a9a9a"))
+
+            part_files = []
+            for part in it["parts"]:
+                try:
+                    # 分卷下载到临时目录，普通文件直接落到目标目录
+                    if it["split"]:
+                        dest = out / ".parts" / part
+                    else:
+                        dest = target_dir / it["name"]
+
+                    def prog(d, t, base=done_base):
+                        self.after(0, lambda: (
+                            self.cloud_bar.set((base + d) / max(total, 1)),
+                            self.lbl_cloud_progress.configure(
+                                text=f"{fmt_size(base + d)} / {fmt_size(total)}")))
+
+                    f = cloud.download_asset(part, dest, progress=prog)
+                    part_files.append(f)
+                    done_base += f.stat().st_size
+                except Exception as e:
+                    self.after(0, lambda m=str(e): self.lbl_cloud_progress.configure(
+                        text=f"下载失败：{m}", text_color="#e08a8a"))
+                    return
+
+            if it["split"] and part_files:
+                self.after(0, lambda t=it["name"]: self.lbl_cloud_progress.configure(
+                    text=f"解压 {t}…", text_color="#9a9a9a"))
+                ok = cloud.extract_7z(part_files[0], target_dir)
+                for f in part_files:
+                    try:
+                        f.unlink()
+                    except Exception:
+                        pass
+                self.after(0, lambda o=ok: self.lbl_cloud_progress.configure(
+                    text="解压完成" if o else "解压失败（需要 7-Zip）",
+                    text_color="#7ddc7d" if o else "#e08a8a"))
+
+        self.after(0, lambda: (
+            self.cloud_bar.set(1),
+            self.lbl_cloud_progress.configure(
+                text=f"全部完成，保存于 {out}", text_color="#7ddc7d")))
 
     # ============================================================ 通用
     def _card(self, parent, title):
