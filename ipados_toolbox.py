@@ -30,7 +30,7 @@ import customtkinter as ctk
 import cloud
 import instance_guard
 
-VERSION = "1.4.1"
+VERSION = "1.4.2"
 DEFAULT_REPO = "zhuyejun520/ipados-toolbox"
 APP_TITLE = "iPadOS 安装工具箱"
 PY_REL = Path("host") / "python" / "python.exe"
@@ -878,6 +878,7 @@ class Toolbox(ctk.CTk):
         row.pack(fill="x")
         self._btn(row, "检测 iPad", self.detect_ios, 110).pack(side="left")
         self._btn(row, "列出已装应用", self.show_ios_apps, 130, muted=True).pack(side="left", padx=8)
+        self._btn(row, "诊断", self.diagnose_ios, 70, muted=True).pack(side="left")
         self.lbl_ios_state = ctk.CTkLabel(row, text="未检测", font=ui_font(12),
                                           text_color="#777", anchor="w")
         self.lbl_ios_state.pack(side="left", padx=10, fill="x", expand=True)
@@ -917,6 +918,70 @@ class Toolbox(ctk.CTk):
         self._ios_serial = None
         self._ipa_selected = None
 
+    def diagnose_ios(self):
+        """输出诊断信息，帮助定位"点了信任仍识别不到"。"""
+        win = ctk.CTkToplevel(self)
+        win.title("设备诊断")
+        win.geometry("760x560")
+        win.transient(self)
+        box = ctk.CTkTextbox(win, font=("Consolas", 11), wrap="none")
+        box.pack(fill="both", expand=True, padx=12, pady=12)
+
+        def put(t=""):
+            box.insert("end", t + "\n")
+            box.see("end")
+
+        def work():
+            import iosapp
+            put("=== 环境 ===")
+            try:
+                info = iosapp.diagnose()
+            except Exception as e:
+                put("诊断失败：%s" % e)
+                return
+
+            put("Apple Mobile Device Service : %s"
+                % ("运行中" if info["service_running"] else "未运行 ← 需要启动"))
+            put("配对记录数量               : %d" % len(info["pair_records"]))
+            for r in info["pair_records"][:6]:
+                put("    %s" % r)
+            put("")
+            put("=== USB 上的 Apple 设备 ===")
+            if info["usb_devices"]:
+                for d in info["usb_devices"]:
+                    put("  %s" % d)
+                if not any("Mobile Device" in d for d in info["usb_devices"]):
+                    put("  ! 没看到 Apple Mobile Device — 驱动可能没装好")
+            else:
+                put("  （没有匹配 Apple 的设备）")
+            put("")
+            put("=== usbmuxd 枚举 ===")
+            put("设备数: %d" % info["raw_count"])
+            if info.get("error"):
+                put("  错误: %s" % info["error"])
+            for d in info["devices"]:
+                put("  serial=%s" % d["serial"])
+                put("  type=%s  id=%s" % (d["connection_type"], d["device_id"]))
+                put("  raw=%s" % d["repr"])
+            put("")
+            put("=== 判定 ===")
+            if not info["service_running"]:
+                put("✗ 服务没运行 — 先装 iTunes/Apple Devices，或在服务里启动")
+            elif info["raw_count"] == 0:
+                put("✗ usbmuxd 看不到设备。逐一排查：")
+                put("  1. 换一根确定能传数据的数据线（充电线不行）")
+                put("  2. 拔下重插，换个 USB 口，别用 Hub")
+                put("  3. iPad 解锁后重新点「信任此电脑」")
+                put("  4. 设备管理器 → 通用串行总线设备，看 Apple Mobile Device 是否带黄叹号")
+                put("  5. 装了 iTunes 但驱动没装：重装 iTunes 或 Apple Devices")
+                put("  6. 关闭 爱思助手 / iMazing / 沙漏 等占用 usbmuxd 的软件")
+            else:
+                put("✓ usbmuxd 已看到设备，问题可能在配对记录")
+                put("  可尝试：删除 %s 下的 plist 后重新插线配对"
+                    % r"C:\ProgramData\Apple\Lockdown")
+
+        threading.Thread(target=work, daemon=True).start()
+
     def detect_ios(self):
         self.lbl_ios_state.configure(text="正在检测…", text_color="#9a9a9a")
 
@@ -930,7 +995,7 @@ class Toolbox(ctk.CTk):
                 devs = iosapp.list_devices()
                 if not devs:
                     self.after(0, lambda: self.lbl_ios_state.configure(
-                        text="未发现设备（确认已插 USB、设备已解锁、处于 iPadOS）",
+                        text="未发现设备 —— 点右侧「诊断」看具体原因",
                         text_color="#e08a8a"))
                     return
                 d = devs[0]
