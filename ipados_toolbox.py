@@ -29,7 +29,7 @@ import customtkinter as ctk
 
 import cloud
 
-VERSION = "1.2.0"
+VERSION = "1.3.0"
 DEFAULT_REPO = "zhuyejun520/ipados-toolbox"
 APP_TITLE = "iPadOS 安装工具箱"
 PY_REL = Path("host") / "python" / "python.exe"
@@ -858,30 +858,85 @@ class Toolbox(ctk.CTk):
             text=f"{len(items)} 项，共 {fmt_size(total)}", text_color="#7ddc7d")
         self._cloud_items = items
 
-        # 按文件夹分组
+        # 按文件夹分组，默认收起
         groups = {}
         for it in items:
             groups.setdefault(it["folder"] or "未分类", []).append(it)
 
+        self._folder_bodies = {}
+        self._folder_arrows = {}
+
         for folder in sorted(groups):
-            head = ctk.CTkLabel(self.cloud_list, text=f"📁 {folder}",
-                                font=ui_font(12, True), text_color="#8ab4f8", anchor="w")
-            head.pack(fill="x", padx=8, pady=(8, 2))
+            kids = sorted(groups[folder], key=lambda x: x["name"])
+            fsize = sum(k["size"] for k in kids)
 
-            for it in sorted(groups[folder], key=lambda x: x["name"]):
-                row = ctk.CTkFrame(self.cloud_list, fg_color="transparent")
-                row.pack(fill="x", padx=20, pady=2)
+            head = ctk.CTkFrame(self.cloud_list, fg_color="#232323", corner_radius=8)
+            head.pack(fill="x", padx=6, pady=(8, 2))
 
-                title = it["name"]
-                if it["split"]:
-                    title += f"  (分卷×{len(it['parts'])})"
-                ctk.CTkLabel(row, text=title, font=ui_font(12), anchor="w",
-                             width=430).pack(side="left")
+            arrow = ctk.CTkLabel(head, text="▸", font=ui_font(13, True),
+                                 text_color="#8ab4f8", width=20)
+            arrow.pack(side="left", padx=(10, 2), pady=6)
+            title = ctk.CTkLabel(head, text=f"{folder}",
+                                 font=ui_font(13, True), text_color="#8ab4f8", anchor="w")
+            title.pack(side="left", pady=6)
+            ctk.CTkLabel(head, text=f"{len(kids)} 项 · {fmt_size(fsize)}",
+                         font=ui_font(11), text_color="#8a8a8a").pack(side="left", padx=10)
+            ctk.CTkButton(head, text="全部下载", width=84, height=26, corner_radius=6,
+                          font=ui_font(11),
+                          command=lambda ks=kids: self._download_group(ks)).pack(side="right", padx=10)
+
+            body = ctk.CTkFrame(self.cloud_list, fg_color="transparent")
+            # 默认不 pack，即收起
+
+            for it in kids:
+                row = ctk.CTkFrame(body, fg_color="transparent")
+                row.pack(fill="x", padx=(36, 10), pady=2)
+                name = it["name"] + (f"  (分卷×{len(it['parts'])})" if it["split"] else "")
+                ctk.CTkLabel(row, text=name, font=ui_font(12), anchor="w",
+                             width=420).pack(side="left")
                 ctk.CTkLabel(row, text=fmt_size(it["size"]), font=ui_font(11),
                              text_color="#8a8a8a", width=90).pack(side="left")
                 ctk.CTkButton(row, text="下载", width=64, height=26, corner_radius=6,
                               font=ui_font(11),
                               command=lambda x=it: self.download_cloud_item(x)).pack(side="right")
+
+            self._folder_bodies[folder] = body
+            self._folder_arrows[folder] = arrow
+
+            def toggle(f=folder, b=body, a=arrow):
+                if b.winfo_ismapped():
+                    b.pack_forget()
+                    a.configure(text="▸")
+                else:
+                    b.pack(fill="x", after=head)
+                    a.configure(text="▾")
+
+            for w in (head, arrow, title):
+                w.bind("<Button-1>", lambda e, t=toggle: t())
+                w.bind("<Double-Button-1>", lambda e, t=toggle: t())
+
+    def _toggle_folder(self, folder):
+        body = getattr(self, "_folder_bodies", {}).get(folder)
+        arrow = getattr(self, "_folder_arrows", {}).get(folder)
+        if body is None:
+            return
+        if body.winfo_ismapped():
+            body.pack_forget()
+            if arrow:
+                arrow.configure(text="▸")
+        else:
+            body.pack(fill="x")
+            if arrow:
+                arrow.configure(text="▾")
+
+    def _download_group(self, kids):
+        if not kids:
+            return
+        total = sum(k["size"] for k in kids)
+        if not messagebox.askyesno(APP_TITLE,
+                                   f"下载这一组 {len(kids)} 项，共 {fmt_size(total)}？"):
+            return
+        threading.Thread(target=self._cloud_worker, args=(kids,), daemon=True).start()
 
     def download_all_cloud(self):
         items = getattr(self, "_cloud_items", None)
