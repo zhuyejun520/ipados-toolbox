@@ -28,8 +28,9 @@ from tkinter import filedialog, messagebox, simpledialog
 import customtkinter as ctk
 
 import cloud
+import instance_guard
 
-VERSION = "1.3.0"
+VERSION = "1.4.1"
 DEFAULT_REPO = "zhuyejun520/ipados-toolbox"
 APP_TITLE = "iPadOS 安装工具箱"
 PY_REL = Path("host") / "python" / "python.exe"
@@ -690,6 +691,8 @@ class Toolbox(ctk.CTk):
         self.lbl_state = ctk.CTkLabel(head, text="就绪", font=ui_font(12), text_color="#888")
         self.lbl_state.pack(side="right", padx=(0, 10))
 
+        self._check_instances()
+
         self.tabs = ctk.CTkTabview(self, corner_radius=12, fg_color="#161616",
                                    segmented_button_selected_color=ACCENT,
                                    segmented_button_selected_hover_color=ACCENT_HOVER,
@@ -698,10 +701,12 @@ class Toolbox(ctk.CTk):
         self.tab_ipados = self.tabs.add("安装 iPadOS")
         self.tab_visor = self.tabs.add("多系统引导")
         self.tab_cloud = self.tabs.add("云端下载")
+        self.tab_apps = self.tabs.add("安装应用")
 
         self._build_ipados(self.tab_ipados)
         self._build_visor(self.tab_visor)
         self._build_cloud(self.tab_cloud)
+        self._build_apps(self.tab_apps)
 
         self.lbl_status = ctk.CTkLabel(self, text="就绪", font=ui_font(12),
                                        text_color="#9a9a9a", anchor="w")
@@ -832,6 +837,214 @@ class Toolbox(ctk.CTk):
                           "· 全部下载耗时取决于你的带宽",
                      font=ui_font(12), text_color="#9a9a9a", justify="left",
                      anchor="w").pack(fill="x", padx=18, pady=(0, 12))
+
+    # ============================================================ 多实例检测
+    def _check_instances(self):
+        """启动时检测是否已有其它实例。有则询问：关闭它们，还是退出自己。"""
+        try:
+            others = instance_guard.find_other_instances()
+        except Exception:
+            return
+        if not others:
+            return
+
+        n = len(others)
+        keep = messagebox.askyesno(
+            APP_TITLE,
+            f"检测到还有 {n} 个工具箱进程在运行。\n\n"
+            "多个实例会互相抢占 iPad 的安装通道，导致安装卡住。\n\n"
+            "是 —— 关闭其它进程，只保留当前这个\n"
+            "否 —— 退出当前这个，保留其它",
+            icon="warning")
+        if keep:
+            ok, fail = instance_guard.kill_instances(others)
+            if fail:
+                messagebox.showwarning(
+                    APP_TITLE,
+                    f"已关闭 {ok} 个，还有 {fail} 个没能关闭。\n"
+                    "请手动在任务管理器里结束「iPadOS安装工具箱」。")
+        else:
+            self.destroy()
+            sys.exit(0)
+
+    # ============================================================ 安装应用
+    def _build_apps(self, parent):
+        scroll = ctk.CTkScrollableFrame(parent, fg_color="transparent",
+                                        scrollbar_button_color="#333")
+        scroll.pack(fill="both", expand=True)
+
+        card = self._card(scroll, "设备")
+        row = ctk.CTkFrame(card, fg_color="transparent")
+        row.pack(fill="x")
+        self._btn(row, "检测 iPad", self.detect_ios, 110).pack(side="left")
+        self._btn(row, "列出已装应用", self.show_ios_apps, 130, muted=True).pack(side="left", padx=8)
+        self.lbl_ios_state = ctk.CTkLabel(row, text="未检测", font=ui_font(12),
+                                          text_color="#777", anchor="w")
+        self.lbl_ios_state.pack(side="left", padx=10, fill="x", expand=True)
+
+        hint = ctk.CTkFrame(card, fg_color="#242018", corner_radius=10)
+        hint.pack(fill="x", pady=(10, 0))
+        ctk.CTkLabel(hint,
+                     text="首次连接时，iPadOS 桌面会弹出「要信任此电脑吗」——请点「信任」，否则无法安装。\n"
+                          "设备需解锁，且 Windows 上的 Apple Mobile Device Service 要在运行。",
+                     font=ui_font(11), text_color="#c8b06a", justify="left",
+                     anchor="w").pack(fill="x", padx=14, pady=10)
+
+        card2 = self._card(scroll, "安装 IPA")
+        row2 = ctk.CTkFrame(card2, fg_color="transparent")
+        row2.pack(fill="x")
+        self._btn(row2, "选择 IPA 文件", self.pick_ipa, 130).pack(side="left")
+        self.btn_ios_install = self._btn(row2, "开始安装", self.install_ipa_selected, 110)
+        self.btn_ios_install.pack(side="left", padx=8)
+        self.lbl_ipa_path = ctk.CTkLabel(card2, text="未选择文件", font=ui_font(11),
+                                         text_color="#8a8a8a", anchor="w")
+        self.lbl_ipa_path.pack(fill="x", pady=(8, 0))
+
+        self.ios_bar = ctk.CTkProgressBar(card2, height=8, corner_radius=4)
+        self.ios_bar.pack(fill="x", pady=(10, 0))
+        self.ios_bar.set(0)
+        self.lbl_ios_progress = ctk.CTkLabel(card2, text="", font=ui_font(11),
+                                             text_color="#9a9a9a", anchor="w")
+        self.lbl_ios_progress.pack(fill="x", pady=(4, 0))
+
+        card3 = self._card(scroll, "已安装应用")
+        self.ios_apps_box = ctk.CTkScrollableFrame(card3, fg_color="#161616",
+                                                   height=240, corner_radius=10)
+        self.ios_apps_box.pack(fill="both", expand=True)
+        ctk.CTkLabel(self.ios_apps_box, text="点上方「列出已装应用」加载",
+                     font=ui_font(11), text_color="#666").pack(pady=20)
+
+        self._ios_serial = None
+        self._ipa_selected = None
+
+    def detect_ios(self):
+        self.lbl_ios_state.configure(text="正在检测…", text_color="#9a9a9a")
+
+        def work():
+            try:
+                import iosapp
+                if not iosapp.start_service():
+                    self.after(0, lambda: self.lbl_ios_state.configure(
+                        text="Apple Mobile Device Service 未运行", text_color="#e08a8a"))
+                    return
+                devs = iosapp.list_devices()
+                if not devs:
+                    self.after(0, lambda: self.lbl_ios_state.configure(
+                        text="未发现设备（确认已插 USB、设备已解锁、处于 iPadOS）",
+                        text_color="#e08a8a"))
+                    return
+                d = devs[0]
+                self._ios_serial = d["serial"]
+                info = iosapp.pair(serial=self._ios_serial, timeout=90)
+                txt = "%s · %s · iOS %s" % (
+                    info.get("device_name") or info["serial"],
+                    info.get("product_type", ""), info.get("ios_version", ""))
+                self.after(0, lambda: self.lbl_ios_state.configure(
+                    text="已连接：" + txt, text_color="#7ddc7d"))
+            except Exception as e:
+                msg = str(e)
+                if "PairingDialog" in msg or "trust" in msg.lower() or "信任" in msg:
+                    msg = "等待你在设备上点「信任此电脑」后重试"
+                self.after(0, lambda: self.lbl_ios_state.configure(
+                    text="连接失败：" + msg[:80], text_color="#e08a8a"))
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def show_ios_apps(self):
+        self.lbl_ios_progress.configure(text="正在读取应用列表…", text_color="#9a9a9a")
+
+        def work():
+            try:
+                import iosapp
+                apps = iosapp.list_apps(serial=self._ios_serial)
+                self.after(0, lambda: self._render_ios_apps(apps))
+            except Exception as e:
+                self.after(0, lambda: self.lbl_ios_progress.configure(
+                    text="读取失败：" + str(e)[:80], text_color="#e08a8a"))
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _render_ios_apps(self, apps):
+        for w in self.ios_apps_box.winfo_children():
+            w.destroy()
+        if not apps:
+            ctk.CTkLabel(self.ios_apps_box, text="没有第三方应用",
+                         font=ui_font(11), text_color="#666").pack(pady=20)
+            self.lbl_ios_progress.configure(text="0 个应用", text_color="#8a8a8a")
+            return
+        self.lbl_ios_progress.configure(text="%d 个应用" % len(apps), text_color="#7ddc7d")
+        for a in apps:
+            row = ctk.CTkFrame(self.ios_apps_box, fg_color="transparent")
+            row.pack(fill="x", padx=6, pady=2)
+            ctk.CTkLabel(row, text=a["name"], font=ui_font(12), anchor="w",
+                         width=300).pack(side="left")
+            ctk.CTkLabel(row, text=a["version"], font=ui_font(10),
+                         text_color="#777", width=70).pack(side="left")
+            ctk.CTkButton(row, text="卸载", width=56, height=24, corner_radius=6,
+                          font=ui_font(10), fg_color="#4a2020", hover_color="#5a2828",
+                          command=lambda b=a["bundle_id"]: self.uninstall_ios(b)).pack(side="right")
+
+    def uninstall_ios(self, bundle_id):
+        if not messagebox.askyesno(APP_TITLE, f"卸载 {bundle_id}？"):
+            return
+        try:
+            import iosapp
+            iosapp.uninstall(bundle_id, serial=self._ios_serial)
+            self.lbl_ios_progress.configure(text="已卸载 " + bundle_id, text_color="#7ddc7d")
+            self.show_ios_apps()
+        except Exception as e:
+            self.lbl_ios_progress.configure(text="卸载失败：" + str(e)[:80],
+                                            text_color="#e08a8a")
+
+    def pick_ipa(self):
+        f = filedialog.askopenfilename(title="选择 IPA",
+                                       filetypes=[("iOS 应用包", "*.ipa"), ("所有文件", "*.*")])
+        if not f:
+            return
+        self._ipa_selected = Path(f)
+        self.lbl_ipa_path.configure(text=str(self._ipa_selected), text_color="#c8c8c8")
+
+    def install_ipa_selected(self):
+        if not self._ipa_selected or not Path(self._ipa_selected).is_file():
+            messagebox.showwarning(APP_TITLE, "先选择一个 .ipa 文件")
+            return
+        self.install_ipa_file(Path(self._ipa_selected))
+
+    def install_ipa_file(self, ipa: Path):
+        if not messagebox.askyesno(
+                APP_TITLE,
+                "安装前请确认：\n\n"
+                "1. iPad 已用数据线连到电脑\n"
+                "2. iPad 已解锁\n"
+                "3. 如果屏幕弹出「要信任此电脑吗」，点「信任」\n\n"
+                "准备好后点「是」开始安装。"):
+            return
+
+        self.lbl_ios_progress.configure(text="准备中…", text_color="#9a9a9a")
+        self.ios_bar.set(0.02)
+
+        def work():
+            try:
+                import iosapp
+
+                def prog(stage, pct):
+                    self.after(0, lambda: (
+                        self.lbl_ios_progress.configure(text=stage, text_color="#9a9a9a"),
+                        self.ios_bar.set((pct or 0) / 100.0)))
+
+                iosapp.install_ipa(ipa, serial=self._ios_serial, progress=prog)
+                self.after(0, lambda: (
+                    self.ios_bar.set(1),
+                    self.lbl_ios_progress.configure(
+                        text="安装成功：" + ipa.name, text_color="#7ddc7d")))
+                self.show_ios_apps()
+            except Exception as e:
+                self.after(0, lambda: (
+                    self.ios_bar.set(0),
+                    self.lbl_ios_progress.configure(
+                        text=str(e)[:160], text_color="#e08a8a")))
+
+        threading.Thread(target=work, daemon=True).start()
 
     def refresh_cloud(self):
         self.lbl_cloud_state.configure(text="正在读取云端列表…")
@@ -1008,6 +1221,23 @@ class Toolbox(ctk.CTk):
             self.cloud_bar.set(1),
             self.lbl_cloud_progress.configure(
                 text=f"全部完成，保存于 {out}", text_color="#7ddc7d")))
+
+        # 下载完成后，若含 IPA 则询问是否安装
+        ipas = []
+        for it in items:
+            folder = it["folder"]
+            target = (out / folder) if folder else out
+            for name in ([it["name"]] if not it["split"] else []):
+                fp = target / name
+                if fp.suffix.lower() == ".ipa" and fp.is_file():
+                    ipas.append(fp)
+        if ipas:
+            def ask():
+                for fp in ipas:
+                    if messagebox.askyesno(APP_TITLE,
+                                           f"已下载 {fp.name}\n\n现在安装到 iPad？"):
+                        self.install_ipa_file(fp)
+            self.after(0, ask)
 
     # ============================================================ 通用
     def _card(self, parent, title):
