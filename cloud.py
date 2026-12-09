@@ -10,6 +10,7 @@
 import base64
 import hashlib
 import json
+import re
 import os
 import subprocess
 import urllib.error
@@ -51,14 +52,26 @@ def _get(url, timeout=60):
 
 
 def fetch_manifest() -> dict:
+    # 先试 raw.githubusercontent（快，但国内常被墙）
     for branch in ("main", "master"):
         try:
-            raw = _get(f"https://raw.githubusercontent.com/{OWNER}/{REPO}/{branch}/manifest.json")
+            raw = _get(f"https://raw.githubusercontent.com/{OWNER}/{REPO}/{branch}/manifest.json",
+                       timeout=12)
             data = json.loads(raw)
             if data.get("files"):
                 return data
         except Exception:
-            continue
+            pass
+    # 回退到 GitHub API（走 api.github.com，通常可达）
+    try:
+        import base64
+        info = json.loads(_get(f"{API}/repos/{OWNER}/{REPO}/contents/manifest.json", timeout=20))
+        raw = base64.b64decode(info["content"])
+        data = json.loads(raw)
+        if data.get("files"):
+            return data
+    except Exception:
+        pass
     return {}
 
 
@@ -94,12 +107,12 @@ def list_items() -> list:
         groups = {}
         for a in fetch_assets():
             raw = a["name"]
-            if ".7z.0" in raw:
-                stem, _, idx = raw.partition(".7z.0")
+            m = re.match(r"^(.*?)(?:\.7z\.0(\d+)|(?:\.part|_part)(\d+))$", raw, re.I)
+            if m:
+                stem = m.group(1)
                 combined = b64decode_name(stem)
                 folder, name = split_folder(combined)
-                key = combined
-                g = groups.setdefault(key, {
+                g = groups.setdefault(combined, {
                     "folder": folder, "name": name, "combined": combined,
                     "size": 0, "parts": [], "split": True,
                 })
