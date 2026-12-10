@@ -31,7 +31,7 @@ import cloud
 import instance_guard
 import bilifix
 
-VERSION = "1.5.0"
+VERSION = "1.5.1"
 DEFAULT_REPO = "zhuyejun520/ipados-toolbox"
 APP_TITLE = "iPadOS 安装工具箱"
 PY_REL = Path("host") / "python" / "python.exe"
@@ -865,19 +865,45 @@ class Toolbox(ctk.CTk):
                     self.ios_bar.set((pct or 0) / 100.0)))
 
             # 先试直接替换已安装应用
-            try:
-                prog("检查设备访问权限…", 5)
-                res = bilifix.patch_via_afc(patch, serial=self._ios_serial, progress=prog)
-                msg = res.get("message", "完成")
-                if res.get("backup"):
-                    msg += "\n\n原文件已备份为 BiliBiliTweak.dylib.bak-toolbox"
-                self.after(0, lambda: (
-                    self.ios_bar.set(1),
-                    self.lbl_ios_progress.configure(text="修复完成", text_color="#7ddc7d"),
-                    messagebox.showinfo(APP_TITLE, msg)))
-                return
-            except Exception as e:
-                direct_err = str(e)
+            force = False
+            while True:
+                try:
+                    prog("检查设备访问权限…", 5)
+                    res = bilifix.patch_via_afc(patch, serial=self._ios_serial,
+                                                progress=prog, force=force)
+                    msg = res.get("message", "完成")
+                    if res.get("backup"):
+                        msg += "\n\n原文件已备份为 BiliBiliTweak.dylib.bak-toolbox"
+                    self.after(0, lambda: (
+                        self.ios_bar.set(1),
+                        self.lbl_ios_progress.configure(text="修复完成", text_color="#7ddc7d"),
+                        messagebox.showinfo(APP_TITLE, msg)))
+                    return
+                except bilifix.UnknownSourceError as e:
+                    ans = [None]
+
+                    def ask(err=e):
+                        ans[0] = messagebox.askyesno(
+                            APP_TITLE,
+                            "设备上这个 dylib 的摘要不在补丁作者的已知列表里：\n\n"
+                            "%s\n（%d 字节）\n\n"
+                            "已知的是：\n  %s\n  %s\n\n"
+                            "白名单来自作者自己环境的版本，和你装的去广告版不同属正常。\n"
+                            "是否仍然替换？（会先备份原文件，可随时恢复）"
+                            % (err.sha, err.size,
+                               "46eadfce1d121fa6…", "680608538bb126e5…"))
+
+                    self.after(0, ask)
+                    while ans[0] is None:
+                        time.sleep(0.2)
+                    if ans[0]:
+                        force = True
+                        continue
+                    direct_err = "用户取消了强制替换"
+                    break
+                except Exception as e:
+                    direct_err = str(e)
+                    break
 
             # 回退：重打包 IPA 再安装
             def fallback():
