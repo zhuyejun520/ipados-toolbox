@@ -29,8 +29,9 @@ import customtkinter as ctk
 
 import cloud
 import instance_guard
+import bilifix
 
-VERSION = "1.4.2"
+VERSION = "1.5.0"
 DEFAULT_REPO = "zhuyejun520/ipados-toolbox"
 APP_TITLE = "iPadOS 安装工具箱"
 PY_REL = Path("host") / "python" / "python.exe"
@@ -838,6 +839,90 @@ class Toolbox(ctk.CTk):
                      font=ui_font(12), text_color="#9a9a9a", justify="left",
                      anchor="w").pack(fill="x", padx=18, pady=(0, 12))
 
+    # ============================================================ 哔哩哔哩黑屏修复
+    def fix_bilibili(self):
+        z = filedialog.askopenfilename(
+            title="选择哔哩哔哩黑屏修复补丁包",
+            filetypes=[("补丁包", "*.zip"), ("所有文件", "*.*")])
+        if not z:
+            return
+
+        def work():
+            import tempfile, zipfile
+            tmp = Path(tempfile.mkdtemp(prefix="bilifix-"))
+            try:
+                with zipfile.ZipFile(z) as zf:
+                    zf.extractall(tmp)
+                patch = bilifix.load_patch(tmp)
+            except Exception as e:
+                self.after(0, lambda: messagebox.showerror(
+                    APP_TITLE, "补丁包无效：\n\n%s" % e))
+                return
+
+            def prog(stage, pct):
+                self.after(0, lambda: (
+                    self.lbl_ios_progress.configure(text=stage, text_color="#9a9a9a"),
+                    self.ios_bar.set((pct or 0) / 100.0)))
+
+            # 先试直接替换已安装应用
+            try:
+                prog("检查设备访问权限…", 5)
+                res = bilifix.patch_via_afc(patch, serial=self._ios_serial, progress=prog)
+                msg = res.get("message", "完成")
+                if res.get("backup"):
+                    msg += "\n\n原文件已备份为 BiliBiliTweak.dylib.bak-toolbox"
+                self.after(0, lambda: (
+                    self.ios_bar.set(1),
+                    self.lbl_ios_progress.configure(text="修复完成", text_color="#7ddc7d"),
+                    messagebox.showinfo(APP_TITLE, msg)))
+                return
+            except Exception as e:
+                direct_err = str(e)
+
+            # 回退：重打包 IPA 再安装
+            def fallback():
+                if not messagebox.askyesno(
+                        APP_TITLE,
+                        "无法直接修改设备上的应用：\n%s\n\n"
+                        "改用第二种方式：把一个官方 8.90.1 的 IPA 打上补丁再安装。\n"
+                        "需要一个已包含 BiliBiliTweak.dylib 的原始 8.90.1 IPA。\n\n"
+                        "现在选择这个 IPA 吗？" % direct_err[:200]):
+                    self.lbl_ios_progress.configure(text="已取消", text_color="#8a8a8a")
+                    return
+                ipa = filedialog.askopenfilename(
+                    title="选择哔哩哔哩 8.90.1 原始 IPA",
+                    filetypes=[("iOS 应用包", "*.ipa"), ("所有文件", "*.*")])
+                if not ipa:
+                    return
+
+                def rebuild():
+                    out = Path(ipa).with_name(Path(ipa).stem + "-bili-fix.ipa")
+                    try:
+                        bilifix.patch_ipa(patch, ipa, out, progress=prog)
+                        prog("正在安装到设备…", 92)
+                        import iosapp
+                        iosapp.install_ipa(out, serial=self._ios_serial, progress=prog)
+                        self.after(0, lambda: (
+                            self.ios_bar.set(1),
+                            self.lbl_ios_progress.configure(
+                                text="已重新打包并安装", text_color="#7ddc7d"),
+                            messagebox.showinfo(
+                                APP_TITLE,
+                                "完成。\n\n新 IPA 保存在：\n%s\n\n"
+                                "从多任务里彻底关掉哔哩哔哩后重新打开。" % out)))
+                    except Exception as e:
+                        self.after(0, lambda: (
+                            self.ios_bar.set(0),
+                            self.lbl_ios_progress.configure(
+                                text=str(e)[:120], text_color="#e08a8a"),
+                            messagebox.showerror(APP_TITLE, "失败：\n\n%s" % e)))
+
+                threading.Thread(target=rebuild, daemon=True).start()
+
+            self.after(0, fallback)
+
+        threading.Thread(target=work, daemon=True).start()
+
     # ============================================================ 多实例检测
     def _check_instances(self):
         """启动时检测是否已有其它实例。有则询问：关闭它们，还是退出自己。"""
@@ -897,6 +982,7 @@ class Toolbox(ctk.CTk):
         self._btn(row2, "选择 IPA 文件", self.pick_ipa, 130).pack(side="left")
         self.btn_ios_install = self._btn(row2, "开始安装", self.install_ipa_selected, 110)
         self.btn_ios_install.pack(side="left", padx=8)
+        self._btn(row2, "B站黑屏修复", self.fix_bilibili, 120, muted=True).pack(side="left")
         self.lbl_ipa_path = ctk.CTkLabel(card2, text="未选择文件", font=ui_font(11),
                                          text_color="#8a8a8a", anchor="w")
         self.lbl_ipa_path.pack(fill="x", pady=(8, 0))
