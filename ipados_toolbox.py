@@ -31,7 +31,7 @@ import cloud
 import instance_guard
 import bilifix
 
-VERSION = "1.5.1"
+VERSION = "1.5.2"
 DEFAULT_REPO = "zhuyejun520/ipados-toolbox"
 APP_TITLE = "iPadOS 安装工具箱"
 PY_REL = Path("host") / "python" / "python.exe"
@@ -168,6 +168,34 @@ def ensure_platform_tools() -> Path:
     except Exception:
         pass
     return dst
+
+
+def find_kit_in(base: Path, which: str):
+    """在 base 及其下一层子目录里找工具包根目录。
+
+    两类包结构不同：
+      iPadOS  → base/<某个目录>/installer.py
+      Visor   → base/installer.py（散文件）
+    所以先看 base 本身，再扫一层子目录。
+    """
+    if which == "ipados":
+        hit = find_ipados_kit(base)
+        if hit:
+            return hit
+    else:
+        hit = find_visor_kit(base)
+        if hit:
+            return hit
+
+    try:
+        children = sorted([d for d in base.iterdir() if d.is_dir()])
+    except Exception:
+        return None
+    for d in children:
+        hit = find_ipados_kit(d) if which == "ipados" else find_visor_kit(d)
+        if hit:
+            return hit
+    return None
 
 
 def find_ipados_kit(base: Path):
@@ -1656,10 +1684,26 @@ class Toolbox(ctk.CTk):
                                        filetypes=[("资源包", "*.zip"), ("所有文件", "*.*")])
         if not z:
             return
-        dest = app_dir()
+        # 两类包结构不同：iPadOS 解压后自带一层目录，Visor 解压后是一堆散文件。
+        # 统一解到程序目录下的 tool 子文件夹，避免散文件污染根目录，
+        # 也不会和已经导入的另一套包混在一起。
+        dest = app_dir() / "tool"
+        # 同一套包重复导入时先清掉旧的 tool 目录，避免残留文件干扰
+        try:
+            if dest.exists():
+                import shutil
+                shutil.rmtree(dest, ignore_errors=True)
+        except Exception:
+            pass
+        try:
+            dest.mkdir(parents=True, exist_ok=True)
+        except Exception as e:
+            messagebox.showerror(APP_TITLE, f"无法创建 tool 目录：{e}")
+            return
+
         btn = self.btn_ip_import if which == "ipados" else self.btn_vi_import
         btn.configure(state="disabled")
-        self.lbl_status.configure(text=f"正在解压 {Path(z).name} …")
+        self.lbl_status.configure(text=f"正在解压 {Path(z).name} 到 tool/ …")
         threading.Thread(target=self._unzip, args=(which, Path(z), dest), daemon=True).start()
 
     def _unzip(self, which, z, dest):
@@ -1672,10 +1716,21 @@ class Toolbox(ctk.CTk):
                     if i % 80 == 0 or i == total:
                         self.after(0, lambda i=i, t=total: self.lbl_status.configure(
                             text=f"解压中 {i}/{t}"))
-            kit = find_ipados_kit(dest) if which == "ipados" else find_visor_kit(dest)
+            kit = find_kit_in(dest, which)
             if not kit:
+                listing = ""
+                try:
+                    listing = "\n\n顶层内容：\n" + "\n".join(
+                        p.name + ("/" if p.is_dir() else "")
+                        for p in sorted(dest.iterdir())[:12])
+                except Exception:
+                    pass
                 self.after(0, lambda: messagebox.showerror(
-                    APP_TITLE, "解压完成，但没有找到可用的工具包根目录"))
+                    APP_TITLE,
+                    "解压完成，但没有找到可用的工具包根目录。"
+                    + listing
+                    + "\n\n如果包里只有一层目录，请确认它包含 installer.py；"
+                      "如果是压缩包套压缩包，请先解压一层再导入。"))
                 self.after(0, lambda: self.btn_ip_import.configure(state="normal"))
                 self.after(0, lambda: self.btn_vi_import.configure(state="normal"))
                 return
